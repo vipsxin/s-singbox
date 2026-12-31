@@ -86,21 +86,21 @@ WireGuard 按 sing-box 1.11+ 的新结构保存到顶层 `endpoints`，Selector/
 **稳定版**（main）：
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/sindricn/s-singbox/main/install.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/vipsxin/s-singbox/main/install.sh)
 ```
 
 
 使用 wget 安装稳定版：
 
 ```bash
-bash <(wget -qO- https://raw.githubusercontent.com/sindricn/s-singbox/main/install.sh)
+bash <(wget -qO- https://raw.githubusercontent.com/vipsxin/s-singbox/main/install.sh)
 ```
 
 ### 快捷命令
 
 ```bash
 # 使用全局命令（推荐）
-s-singbox
+s-sb
 
 # 或使用别名
 singbox-manager

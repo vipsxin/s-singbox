@@ -13,6 +13,9 @@ umask 077
 DEFAULT_BRANCH="main"
 PROJECT_KERNEL_REVISION="1"
 
+# 下载源。使用自己的 fork 时只需修改这一行。
+REPO_URL="${S_SINGBOX_REPO:-https://github.com/vipsxin/s-singbox.git}"
+
 # 在后续给 BRANCH 赋值前保留调用方显式传入的环境变量。
 # 推荐使用 S_SINGBOX_BRANCH；同时兼容已有的 BRANCH 用法。
 INSTALL_BRANCH_OVERRIDE="${S_SINGBOX_BRANCH:-${BRANCH:-}}"
@@ -37,7 +40,7 @@ if [[ $EUID -ne 0 ]]; then
     exit 1
 fi
 
-clear
+clear 2>/dev/null || true
 echo -e "${CYAN}"
 cat << "EOF"
      _                 _
@@ -131,7 +134,7 @@ case $OS in
             print_success "所有依赖已安装"
         fi
         ;;
-    centos|rhel|fedora)
+    centos|rhel|fedora|rocky|almalinux)
         DEPS="curl:curl wget:wget unzip:unzip jq:jq git:git openssl:openssl update-ca-trust:ca-certificates tar:tar gzip:gzip sha256sum:coreutils flock:util-linux python3:python3 iptables:iptables-services"
         missing_deps=()
 
@@ -239,8 +242,8 @@ if [[ ! -f "${SCRIPT_DIR}/singbox-manager.sh" || ! -d "${SCRIPT_DIR}/modules" ]]
 
     # 下载项目文件
     print_info "下载最新代码 (分支: $BRANCH)..."
-    if git clone --depth=1 --branch "$BRANCH" https://github.com/sindricn/s-singbox.git "$TEMP_DIR"; then
-        CLONED_BRANCH=$(git -C "$TEMP_DIR" branch --show-current 2>/dev/null || echo "")
+    if git clone --depth=1 --branch "$BRANCH" "$REPO_URL" "$TEMP_DIR"; then
+        CLONED_BRANCH=$(git -C "$TEMP_DIR" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")
         CLONED_COMMIT=$(git -C "$TEMP_DIR" rev-parse --short HEAD 2>/dev/null || echo "unknown")
         if [[ "$CLONED_BRANCH" != "$BRANCH" ]]; then
             print_error "下载分支校验失败: 期望 $BRANCH，实际 ${CLONED_BRANCH:-unknown}"
@@ -255,23 +258,30 @@ if [[ ! -f "${SCRIPT_DIR}/singbox-manager.sh" || ! -d "${SCRIPT_DIR}/modules" ]]
 
     # 安装到目标目录
     print_info "安装到: $INSTALL_DIR"
-    mkdir -p "$INSTALL_DIR"
     if [[ "$INSTALL_DIR" != "/opt/s-singbox" ]]; then
         print_error "拒绝清理非预期安装目录: $INSTALL_DIR"
         exit 1
     fi
-    find "$INSTALL_DIR" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
-    cp -a "$TEMP_DIR/." "$INSTALL_DIR/"
+    # 先复制到新目录，成功后再替换旧版本
+    NEW_DIR="${INSTALL_DIR}.new"
+    OLD_DIR="${INSTALL_DIR}.old"
+    rm -rf -- "$NEW_DIR" "$OLD_DIR"
+    mkdir -p "$NEW_DIR"
+    cp -a "$TEMP_DIR/." "$NEW_DIR/"
+    if [[ -e "$INSTALL_DIR" ]]; then mv -- "$INSTALL_DIR" "$OLD_DIR"; fi
+    if ! mv -- "$NEW_DIR" "$INSTALL_DIR"; then
+        if [[ -e "$OLD_DIR" ]]; then mv -- "$OLD_DIR" "$INSTALL_DIR"; fi
+        print_error "替换安装目录失败，已保留旧版本"
+        exit 1
+    fi
+    rm -rf -- "$OLD_DIR"
+    # 忽略可执行位变化，避免菜单更新时误报本地修改
+    git -C "$INSTALL_DIR" config core.fileMode false
     # 保留隐藏文件（包括 .git），支持后续在线更新
     print_success ".git 目录已保留，支持后续在线更新"
 
-    # 恢复用户数据
-    if [[ -n "$BACKUP_DIR" && -d "$BACKUP_DIR/data" ]]; then
-        print_info "恢复用户数据..."
-        mkdir -p /var/lib/sing-box
-        cp -a "$BACKUP_DIR/data/." /var/lib/sing-box/ 2>/dev/null || true
-        print_success "用户数据已恢复"
-    fi
+    # 安装过程不修改 /var/lib/sing-box，成功后删除含凭据的临时备份
+    if [[ "$BACKUP_DIR" == /tmp/s-singbox-backup-* ]]; then rm -rf -- "$BACKUP_DIR"; fi
 
     # 清理临时文件
     [[ "$TEMP_DIR" == /tmp/s-singbox-install-* ]] && rm -rf -- "$TEMP_DIR"
@@ -335,10 +345,14 @@ print_success "权限设置完成"
 # 创建软链接
 print_info "创建命令软链接..."
 ln -sf "${SCRIPT_DIR}/singbox-manager.sh" /usr/local/bin/singbox-manager 2>/dev/null || true
-ln -sf "${SCRIPT_DIR}/singbox-manager.sh" /usr/local/bin/s-singbox 2>/dev/null || true
+ln -sf "${SCRIPT_DIR}/singbox-manager.sh" /usr/local/bin/s-sb 2>/dev/null || true
+# 删除旧快捷命令（仅限指向本脚本的软链接）
+if [[ -L /usr/local/bin/s-singbox && "$(readlink /usr/local/bin/s-singbox)" == "${SCRIPT_DIR}/singbox-manager.sh" ]]; then
+    rm -f /usr/local/bin/s-singbox
+fi
 
-if [[ -f /usr/local/bin/s-singbox ]]; then
-    print_success "可以使用 's-singbox' 或 'singbox-manager' 命令启动脚本"
+if [[ -f /usr/local/bin/s-sb ]]; then
+    print_success "可以使用 's-sb' 或 'singbox-manager' 命令启动脚本"
 fi
 
 echo ""
@@ -349,11 +363,11 @@ echo ""
 echo -e "${CYAN}安装信息：${NC}"
 echo -e "  安装目录: ${YELLOW}${SCRIPT_DIR}${NC}"
 if [[ -d "${SCRIPT_DIR}/.git" ]]; then
-    INSTALLED_BRANCH=$(git -C "$SCRIPT_DIR" branch --show-current 2>/dev/null || echo "unknown")
+    INSTALLED_BRANCH=$(git -C "$SCRIPT_DIR" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "unknown")
     INSTALLED_COMMIT=$(git -C "$SCRIPT_DIR" rev-parse --short HEAD 2>/dev/null || echo "unknown")
     echo -e "  代码版本: ${YELLOW}${INSTALLED_BRANCH}@${INSTALLED_COMMIT}${NC}"
 fi
-echo -e "  全局命令: ${YELLOW}s-singbox${NC} / ${YELLOW}singbox-manager${NC}"
+echo -e "  全局命令: ${YELLOW}s-sb${NC} / ${YELLOW}singbox-manager${NC}"
 if command -v sing-box >/dev/null 2>&1; then
     KERNEL_INFO=$(sing-box version 2>/dev/null || true)
     KERNEL_BIN=$(command -v sing-box)
@@ -373,7 +387,7 @@ echo ""
 echo -e "${CYAN}快速开始：${NC}"
 echo ""
 echo -e "  1. 启动管理脚本："
-echo -e "     ${YELLOW}s-singbox${NC}  ${GREEN}(推荐)${NC}"
+echo -e "     ${YELLOW}s-sb${NC}  ${GREEN}(推荐)${NC}"
 echo -e "     或"
 echo -e "     ${YELLOW}singbox-manager${NC}"
 echo -e "     或"
@@ -391,7 +405,7 @@ echo -e "  ${YELLOW}bash ${SCRIPT_DIR}/uninstall.sh${NC}"
 echo ""
 echo -e "${CYAN}文档：${NC}"
 echo -e "  查看完整文档: ${YELLOW}${SCRIPT_DIR}/README.md${NC}"
-echo -e "  项目地址: ${BLUE}https://github.com/sindricn/s-singbox${NC}"
+echo -e "  项目地址: ${BLUE}https://github.com/vipsxin/s-singbox${NC}"
 echo ""
 echo -e "${GREEN}感谢使用 sing-box 管理脚本！${NC}"
 echo ""

@@ -832,6 +832,7 @@ uninstall_script_only() {
     echo "  • 删除管理脚本及相关模块"
     echo "  • 保留 sing-box 核心程序"
     echo "  • 保留所有配置和数据"
+    echo "  • 停用流量/到期限制定时器和端口跳跃恢复服务（依赖本脚本）"
     echo ""
 
     read -p "确认卸载管理脚本？[y/N]: " confirm
@@ -854,6 +855,18 @@ uninstall_script_only() {
 
     # 如果在脚本目录中，先退出到上级目录
     cd /tmp || cd /
+
+    local unit link
+    for unit in sing-box-user-limits.timer sing-box-user-limits.service sing-box-port-hopping.service; do
+        systemctl disable --now "$unit" 2>/dev/null
+        rm -f "/etc/systemd/system/$unit"
+    done
+    systemctl daemon-reload 2>/dev/null
+    for link in /usr/local/bin/singbox-manager /usr/local/bin/s-sb /usr/local/bin/s-singbox; do
+        if [[ -L "$link" && "$(readlink -f "$link")" == "${script_dir}/"* ]]; then
+            rm -f "$link"
+        fi
+    done
 
     rm -rf "$script_dir"
     print_success "管理脚本已卸载"
@@ -1055,10 +1068,10 @@ menu_script() {
                     echo ""
                     print_info "解决方案："
                     echo "  方案1 (推荐): 重新使用在线安装"
-                    echo -e "    ${YELLOW}bash <(curl -fsSL https://raw.githubusercontent.com/sindricn/s-singbox/main/install.sh)${NC}"
+                    echo -e "    ${YELLOW}bash <(curl -fsSL https://raw.githubusercontent.com/vipsxin/s-singbox/main/install.sh)${NC}"
                     echo ""
                     echo "  方案2: 手动下载最新版本"
-                    echo -e "    ${YELLOW}https://github.com/sindricn/s-singbox${NC}"
+                    echo -e "    ${YELLOW}https://github.com/vipsxin/s-singbox${NC}"
                 fi
                 wait_for_input
                 ;;
