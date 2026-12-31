@@ -694,3 +694,11 @@ setup_signal_handlers
 
 # 注册清理函数
 trap cleanup EXIT
+
+# 启动常驻后台进程，并关闭管理锁描述符，避免子进程在脚本退出后继续占用锁
+bg() {
+    (
+        if [[ -n "${MANAGER_LOCK_FD:-}" ]]; then exec {MANAGER_LOCK_FD}>&-; fi
+        exec nohup "$@"
+    ) &
+}

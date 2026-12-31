@@ -3830,7 +3830,7 @@ quick_setup_argo_vless_ws() {
                 # 创建临时隧道
                 print_info "启动临时 Argo 隧道..."
                 local log_file="/tmp/argo-tunnel-${port}.log"
-                nohup /usr/local/bin/cloudflared tunnel --url "http://localhost:${port}" > "$log_file" 2>&1 &
+                bg /usr/local/bin/cloudflared tunnel --url "http://localhost:${port}" > "$log_file" 2>&1
                 local tunnel_pid=$!
 
                 # 等待隧道启动

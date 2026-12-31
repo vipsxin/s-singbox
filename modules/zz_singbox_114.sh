@@ -155,7 +155,7 @@ ensure_singbox_stats_capability() {
                 answer=${answer:-y}
             else
                 print_error "非交互任务无法自动确认内核安装"
-                print_info "请运行 s-singbox，进入【sing-box 管理 → 更新/修复 sing-box 内核】"
+                print_info "请运行 s-sb，进入【sing-box 管理 → 更新/修复 sing-box 内核】"
                 return 1
             fi
             ;;

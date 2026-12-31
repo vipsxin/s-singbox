@@ -419,6 +419,41 @@ disable_firewall() {
     esac
 }
 
+# 当前 SSH 端口（sshd 配置 + 本次连接）
+detect_ssh_ports() {
+    local conn=${SSH_CONNECTION:-}
+    {
+        sshd -T 2>/dev/null | awk '$1 == "port" { print $2 }'
+        echo "${conn##* }"
+    } | grep -E '^[0-9]+$' | sort -un
+}
+
+# 启用防火墙前放行 SSH，避免远程连接被锁在门外
+allow_ssh_before_enable() {
+    local fw_type=$1 ports port
+    ports=$(detect_ssh_ports)
+    if [[ -z "$ports" ]]; then
+        print_error "无法确定 SSH 端口，已取消启用防火墙"
+        return 1
+    fi
+    for port in $ports; do
+        print_info "放行 SSH 端口: ${port}/tcp"
+        case $fw_type in
+            ufw)
+                ufw allow "${port}/tcp" || return 1
+                ;;
+            firewalld)
+                if systemctl is-active --quiet firewalld; then
+                    firewall-cmd --permanent --add-port="${port}/tcp" \
+                        && firewall-cmd --add-port="${port}/tcp" || return 1
+                else
+                    firewall-offline-cmd --add-port="${port}/tcp" || return 1
+                fi
+                ;;
+        esac
+    done
+}
+
 # 启用防火墙
 enable_firewall() {
     clear
@@ -429,11 +464,13 @@ enable_firewall() {
 
     case $fw_type in
         ufw)
+            allow_ssh_before_enable ufw || return 1
             ufw --force enable
             print_success "UFW 防火墙已启用"
             ;;
 
         firewalld)
+            allow_ssh_before_enable firewalld || return 1
             systemctl start firewalld
             systemctl enable firewalld
             print_success "Firewalld 防火墙已启用"

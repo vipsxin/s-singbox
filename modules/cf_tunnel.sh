@@ -143,7 +143,7 @@ EOF
 
 # 安装 cloudflared
 install_cloudflared() {
-    if [[ -f "$CLOUDFLARED_BIN" ]]; then
+    if [[ -x "$CLOUDFLARED_BIN" ]] && "$CLOUDFLARED_BIN" version &>/dev/null; then
         print_warning "cloudflared 已安装"
         local version=$("$CLOUDFLARED_BIN" version 2>/dev/null || echo "unknown")
         print_info "当前版本: $version"
@@ -172,24 +172,25 @@ install_cloudflared() {
             ;;
     esac
 
-    # 下载并安装
-    if ! curl -L -o "$CLOUDFLARED_BIN" "$download_url"; then
+    # 下载到临时文件，验证可运行后再替换
+    local tmp
+    tmp=$(mktemp "${CLOUDFLARED_BIN}.XXXXXX") || return 1
+    if ! curl -fL --retry 3 --connect-timeout 15 -o "$tmp" "$download_url"; then
+        rm -f "$tmp"
         print_error "下载 cloudflared 失败"
         return 1
     fi
 
-    chmod +x "$CLOUDFLARED_BIN"
-
-    # 验证安装
-    if [[ -f "$CLOUDFLARED_BIN" ]] && "$CLOUDFLARED_BIN" version &>/dev/null; then
-        print_success "cloudflared 安装成功"
-        local version=$("$CLOUDFLARED_BIN" version)
-        print_info "版本: $version"
-        return 0
-    else
-        print_error "cloudflared 安装失败"
+    chmod 755 "$tmp"
+    if ! "$tmp" version &>/dev/null; then
+        rm -f "$tmp"
+        print_error "cloudflared 安装失败：下载的文件无法运行"
         return 1
     fi
+    mv -f "$tmp" "$CLOUDFLARED_BIN" || { rm -f "$tmp"; return 1; }
+
+    print_success "cloudflared 安装成功"
+    print_info "版本: $("$CLOUDFLARED_BIN" version)"
 }
 
 # 卸载 cloudflared
@@ -201,8 +202,33 @@ uninstall_cloudflared() {
         return 0
     fi
 
-    # 停止所有隧道
-    pkill -f cloudflared
+    # 只停止本脚本创建的隧道
+    stop_argo_keepalive_service
+
+    local tunnels_file="${DATA_DIR}/argo_temp_tunnels.json" pid unit
+    if [[ -f "$tunnels_file" ]]; then
+        for pid in $(jq -r '.tunnels[]?.pid' "$tunnels_file" 2>/dev/null); do
+            if ps -p "$pid" -o args= 2>/dev/null | grep -q 'cloudflared tunnel --url'; then
+                kill "$pid" 2>/dev/null
+            fi
+        done
+        rm -f "$tunnels_file"
+    fi
+
+    for unit in /etc/systemd/system/cloudflared-*.service; do
+        [[ -f "$unit" ]] || continue
+        grep -qF -- "--config ${CLOUDFLARED_CONFIG_DIR}/config-" "$unit" || continue
+        systemctl disable --now "$(basename "$unit")" 2>/dev/null
+        rm -f "$unit"
+    done
+    systemctl daemon-reload 2>/dev/null
+    sleep 1
+
+    # 仍有其他隧道在使用时，保留程序和配置
+    if pgrep -x cloudflared >/dev/null || [[ -f /etc/systemd/system/cloudflared.service ]]; then
+        print_warning "检测到其他 cloudflared 隧道，保留程序和 ${CLOUDFLARED_CONFIG_DIR}"
+        return 0
+    fi
 
     # 删除文件
     rm -f "$CLOUDFLARED_BIN"
@@ -289,7 +315,7 @@ start_argo_keepalive_service() {
     fi
 
     # 启动保活服务
-    nohup "$ARGO_KEEPALIVE_SCRIPT" > /dev/null 2>&1 &
+    bg "$ARGO_KEEPALIVE_SCRIPT" > /dev/null 2>&1
     print_info "Argo隧道保活服务已启动"
 }
 
@@ -421,7 +447,7 @@ start_temp_argo_tunnel() {
 
     # 使用 nohup 在后台运行，并捕获输出
     local log_file="/tmp/argo-tunnel-${local_port}.log"
-    nohup "$CLOUDFLARED_BIN" tunnel --url "http://localhost:${local_port}" > "$log_file" 2>&1 &
+    bg "$CLOUDFLARED_BIN" tunnel --url "http://localhost:${local_port}" > "$log_file" 2>&1
     local pid=$!
 
     # 记录隧道信息用于保活

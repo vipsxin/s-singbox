@@ -3445,8 +3445,8 @@ EOF
         fi
     else
         # 兼容不使用 systemd 的容器环境；该模式不会提供开机自启。
-        nohup "$python_bin" "${DATA_DIR}/subscription_server.py" "$port" "$SUBSCRIPTION_DIR" "$DATA_DIR" \
-            > "${DATA_DIR}/subscription_server.log" 2>&1 &
+        bg "$python_bin" "${DATA_DIR}/subscription_server.py" "$port" "$SUBSCRIPTION_DIR" "$DATA_DIR" \
+            > "${DATA_DIR}/subscription_server.log" 2>&1
         echo $! > "${DATA_DIR}/subscription_server.pid"
         sleep 1
         if ! kill -0 "$(cat "${DATA_DIR}/subscription_server.pid")" 2>/dev/null; then
