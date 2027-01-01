@@ -37,7 +37,8 @@ TAGS_FILE="$TMP_DIR/source/release/DEFAULT_BUILD_TAGS_OTHERS"
 [[ -f "$TAGS_FILE" ]] || TAGS_FILE="$TMP_DIR/source/release/DEFAULT_BUILD_TAGS"
 [[ -f "$TAGS_FILE" ]]
 apply_clash_api_user_patch "$TMP_DIR/source"
-(cd "$TMP_DIR/source" && "$(command -v go)" fmt ./experimental/clashapi/trafficontrol >/dev/null)
+PATCH_FILE=$(clash_api_user_patch_file "$TMP_DIR/source")
+gofmt -w "$PATCH_FILE"
 
 TAGS=$(normalize_singbox_build_tags "$TAGS_FILE" 'with_naive_outbound')
 LDFLAGS=$(compose_singbox_build_ldflags "$TMP_DIR/source" "$VERSION")
@@ -52,8 +53,10 @@ chmod 755 "$OUTPUT"
 
 go version -m "$OUTPUT" | grep -q -- '-tags=.*with_v2ray_api'
 go version -m "$OUTPUT" | grep -q -- '-tags=.*with_clash_api'
-grep -q '"inboundUser":[[:space:]]*t.Metadata.User' \
-    "$TMP_DIR/source/experimental/clashapi/trafficontrol/tracker.go"
+clash_api_user_patch_applied "$TMP_DIR/source" || {
+    echo "Clash API inboundUser patch verification failed" >&2
+    exit 1
+}
 
 if [[ "$TARGET_GOARCH" == amd64 && "$(uname -m)" =~ ^(x86_64|amd64)$ ]]; then
     "$OUTPUT" version | grep -q "sing-box version ${VERSION}"

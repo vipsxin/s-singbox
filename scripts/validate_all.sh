@@ -147,6 +147,23 @@ apply_clash_api_user_patch "$TMP_DIR/patch-source"
 grep -q '"inboundUser":[[:space:]]*t.Metadata.User' "$TMP_DIR/patch-source/experimental/clashapi/trafficontrol/tracker.go"
 [[ "$(grep -c '"inboundUser"' "$TMP_DIR/patch-source/experimental/clashapi/trafficontrol/tracker.go")" == 1 ]]
 
+# Verify the 1.14+ Clash API source layout as well.
+mkdir -p "$TMP_DIR/patch-source-modern/experimental/clashapi"
+cat > "$TMP_DIR/patch-source-modern/experimental/clashapi/connections.go" <<'GO'
+package clashapi
+
+func fixture(c connectionObject) map[string]any {
+    var processPath string
+    return map[string]any{
+        "processPath": processPath,
+    }
+}
+GO
+apply_clash_api_user_patch "$TMP_DIR/patch-source-modern"
+apply_clash_api_user_patch "$TMP_DIR/patch-source-modern"
+clash_api_user_patch_applied "$TMP_DIR/patch-source-modern"
+[[ "$(grep -c '"inboundUser"' "$TMP_DIR/patch-source-modern/experimental/clashapi/connections.go")" == 1 ]]
+
 [[ "$(get_default_domain)" == "www.cloudflare.com" ]]
 ! is_reality_handshake_domain_compatible "www.microsoft.com"
 is_reality_handshake_domain_compatible "www.cloudflare.com"

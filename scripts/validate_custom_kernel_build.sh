@@ -30,8 +30,9 @@ TAGS=$(normalize_singbox_build_tags "$TAGS_FILE" 'with_naive_outbound')
 [[ "$TAGS" == *with_v2ray_api* && "$TAGS" == *with_clash_api* && "$TAGS" != *with_naive_outbound* && "$TAGS" != *' '* ]]
 
 apply_clash_api_user_patch "$TMP_DIR/source"
-grep -q '"inboundUser"' "$TMP_DIR/source/experimental/clashapi/trafficontrol/tracker.go"
-(cd "$TMP_DIR/source" && "$(command -v go)" fmt ./experimental/clashapi/trafficontrol >/dev/null)
+PATCH_FILE=$(clash_api_user_patch_file "$TMP_DIR/source")
+gofmt -w "$PATCH_FILE"
+clash_api_user_patch_applied "$TMP_DIR/source"
 
 LDFLAGS=$(compose_singbox_build_ldflags "$TMP_DIR/source" "$VERSION")
 echo "执行真实 Linux 编译，标签: $TAGS"
