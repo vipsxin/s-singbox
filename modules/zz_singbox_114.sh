@@ -14,7 +14,6 @@ fi
 TRAFFIC_COUNTERS_FILE="${TRAFFIC_COUNTERS_FILE:-${DATA_DIR}/traffic_counters.json}"
 SINGBOX_BUILD_DIR="${SINGBOX_BUILD_DIR:-${DATA_DIR}/build}"
 SINGBOX_GO_DIR="${SINGBOX_GO_DIR:-${DATA_DIR}/toolchains/go}"
-# 默认读取本项目仓库发布的 kernel-stable 清单；可通过环境变量覆盖 fork。
 SINGBOX_KERNEL_RELEASE_REPO="${SINGBOX_KERNEL_RELEASE_REPO:-vipsxin/s-singbox}"
 SINGBOX_KERNEL_CHANNEL_TAG="${SINGBOX_KERNEL_CHANNEL_TAG:-kernel-stable}"
 SINGBOX_PROJECT_KERNEL_REVISION="${SINGBOX_PROJECT_KERNEL_REVISION:-1}"
@@ -958,67 +957,25 @@ run_singbox_go_build() {
     print_success "sing-box 编译完成，用时 $((SECONDS - start_time)) 秒"
 }
 
-# 返回当前 sing-box 版本中 Clash API 连接 JSON 的实际源码文件。
-# 1.10/1.11 等旧结构使用 experimental/clashapi/trafficontrol/tracker.go；
-# 1.14 起流量跟踪移至 common/trafficcontrol，Clash JSON 序列化位于
-# experimental/clashapi/connections.go。
-clash_api_user_patch_file() {
-    local source=$1 legacy modern
-    legacy="$source/experimental/clashapi/trafficontrol/tracker.go"
-    modern="$source/experimental/clashapi/connections.go"
-    if [[ -f "$legacy" ]]; then
-        printf '%s\n' "$legacy"
-    elif [[ -f "$modern" ]]; then
-        printf '%s\n' "$modern"
-    else
-        print_error "未找到受支持的 Clash API 连接序列化源码（旧版 tracker.go / 新版 connections.go）"
+apply_clash_api_user_patch() {
+    local source=$1 tracker_file
+    tracker_file="$source/experimental/clashapi/trafficontrol/tracker.go"
+    [[ -f "$tracker_file" ]] || {
+        print_error "Clash API 连接跟踪源码不存在，无法加入在线用户字段"
+        return 1
+    }
+    grep -q '"inboundUser":[[:space:]]*t.Metadata.User' "$tracker_file" && return 0
+    if grep -q '"inboundUser"' "$tracker_file"; then
+        print_error "Clash API 已存在未知的 inboundUser 实现，拒绝重复修改"
         return 1
     fi
-}
-
-clash_api_user_patch_applied() {
-    local source=$1 patch_file
-    patch_file=$(clash_api_user_patch_file "$source") || return 1
-    if [[ "$patch_file" == */experimental/clashapi/trafficontrol/tracker.go ]]; then
-        grep -Eq '"inboundUser":[[:space:]]*t\.Metadata\.User' "$patch_file"
-    else
-        grep -Eq '"inboundUser":[[:space:]]*c\.Metadata\.User' "$patch_file"
-    fi
-}
-
-apply_clash_api_user_patch() {
-    local source=$1 patch_file
-    patch_file=$(clash_api_user_patch_file "$source") || return 1
-
-    # Legacy source layout (pre-1.14).
-    if [[ "$patch_file" == */experimental/clashapi/trafficontrol/tracker.go ]]; then
-        grep -Eq '"inboundUser":[[:space:]]*t\.Metadata\.User' "$patch_file" && return 0
-        if grep -q '"inboundUser"' "$patch_file"; then
-            print_error "旧版 Clash API 已存在未知的 inboundUser 实现，拒绝重复修改"
-            return 1
-        fi
-        grep -Eq '"processPath":[[:space:]]*processPath,' "$patch_file" || {
-            print_error "旧版 Clash API 源码结构已变化，无法安全应用在线用户补丁"
-            return 1
-        }
-        sed -i '/"processPath":[[:space:]]*processPath,/a\            "inboundUser":     t.Metadata.User,' "$patch_file" || return 1
-    else
-        # Modern source layout (1.14+): the JSON object is assembled in
-        # experimental/clashapi/connections.go from connectionObject c.
-        grep -Eq '"inboundUser":[[:space:]]*c\.Metadata\.User' "$patch_file" && return 0
-        if grep -q '"inboundUser"' "$patch_file"; then
-            print_error "新版 Clash API 已存在未知的 inboundUser 实现，拒绝重复修改"
-            return 1
-        fi
-        grep -Eq '"processPath":[[:space:]]*processPath,' "$patch_file" || {
-            print_error "新版 Clash API connections.go 结构已变化，无法安全应用在线用户补丁"
-            return 1
-        }
-        sed -i '/"processPath":[[:space:]]*processPath,/a\            "inboundUser": c.Metadata.User,' "$patch_file" || return 1
-    fi
-
-    clash_api_user_patch_applied "$source" || {
-        print_error "在线用户字段补丁应用失败或验证不通过"
+    grep -q '"processPath":[[:space:]]*processPath,' "$tracker_file" || {
+        print_error "Clash API 源码结构已变化，无法安全应用在线用户补丁"
+        return 1
+    }
+    sed -i '/"processPath":[[:space:]]*processPath,/a\            "inboundUser":     t.Metadata.User,' "$tracker_file" || return 1
+    grep -q '"inboundUser":[[:space:]]*t.Metadata.User' "$tracker_file" || {
+        print_error "在线用户字段补丁应用失败"
         return 1
     }
 }
@@ -1034,10 +991,19 @@ resolve_singbox_prebuilt_arch() {
 }
 
 write_project_kernel_metadata() {
-    local bin=$1 version=$2 source_kind=${3:-unknown} revision=${4:-$SINGBOX_PROJECT_KERNEL_REVISION} binary_sha tmp
+    local bin=$1 version=$2 source_kind=${3:-unknown} revision=${4:-$SINGBOX_PROJECT_KERNEL_REVISION}
+    local binary_sha tmp features='[]'
     [[ -x "$bin" ]] || return 1
     binary_sha=$(sha256sum "$bin" 2>/dev/null | awk '{print $1}')
     [[ "$binary_sha" =~ ^[a-f0-9]{64}$ ]] || return 1
+
+    # Official upstream binaries do not contain this project's inboundUser patch.
+    if [[ "$source_kind" == "official-release" ]]; then
+        features='["official_upstream"]'
+    else
+        features='["v2ray_api","clash_api","clash_api_inbound_user"]'
+    fi
+
     mkdir -p "$(dirname "$SINGBOX_PROJECT_KERNEL_METADATA")" || return 1
     tmp=$(mktemp "${SINGBOX_PROJECT_KERNEL_METADATA}.tmp.XXXXXX") || return 1
     jq -n \
@@ -1046,7 +1012,8 @@ write_project_kernel_metadata() {
         --arg sha "$binary_sha" \
         --arg source "$source_kind" \
         --arg installed_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-        '{singbox_version:$version,kernel_revision:$revision,binary_sha256:$sha,source:$source,features:["v2ray_api","clash_api","clash_api_inbound_user"],installed_at:$installed_at}' \
+        --argjson features "$features" \
+        '{singbox_version:$version,kernel_revision:$revision,binary_sha256:$sha,source:$source,features:$features,installed_at:$installed_at}' \
         > "$tmp" || { rm -f "$tmp"; return 1; }
     chmod 600 "$tmp"
     mv -f "$tmp" "$SINGBOX_PROJECT_KERNEL_METADATA"
@@ -1074,49 +1041,304 @@ validate_project_kernel_candidate() {
     }
 }
 
-install_prebuilt_singbox_candidate() {
-    local candidate=$1 version=$2 start_after_install=${3:-true} revision=${4:-$SINGBOX_PROJECT_KERNEL_REVISION}
-    local target backup was_active=false
+
+# ---------------------------------------------------------------------------
+# Official / project-custom kernel profiles
+# ---------------------------------------------------------------------------
+SINGBOX_KERNEL_PROFILE_DIR="${SINGBOX_KERNEL_PROFILE_DIR:-${DATA_DIR}/kernel-profiles}"
+
+kernel_source_profile() {
+    local source="${1:-}"
+    case "$source" in
+        official-release) printf 'official\n' ;;
+        github-release|source-build|custom-release|project-custom) printf 'custom\n' ;;
+        *) printf 'unknown\n' ;;
+    esac
+}
+
+save_current_kernel_profile() {
+    local bin source profile version stamp dest tmp
+    bin=$(get_singbox_bin)
+    [[ -x "$bin" ]] || return 0
+
+    source=$(jq -r '.source // empty' "$SINGBOX_PROJECT_KERNEL_METADATA" 2>/dev/null || true)
+    profile=$(kernel_source_profile "$source")
+    [[ "$profile" != "unknown" ]] || {
+        print_warning "当前内核来源无法识别；为避免误覆盖官方/自定义备份，保存到 unknown 档案"
+        profile="unknown"
+    }
+    version=$("$bin" version 2>/dev/null | sed -n 's/^sing-box version[[:space:]]\+v\?\([^[:space:]]\+\).*/\1/p' | head -1)
+    [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]] || version="unknown"
+    stamp=$(date +%Y%m%d_%H%M%S)
+    dest="${SINGBOX_KERNEL_PROFILE_DIR}/${profile}"
+    tmp="${dest}/.latest.tmp.$$"
+
+    mkdir -p "${dest}/history" "$tmp" || return 1
+    install -m 0755 "$bin" "${tmp}/sing-box" || { rm -rf "$tmp"; return 1; }
+    printf '%s\n' "$version" > "${tmp}/version"
+    if [[ -f "$SINGBOX_PROJECT_KERNEL_METADATA" ]]; then
+        cp -a "$SINGBOX_PROJECT_KERNEL_METADATA" "${tmp}/metadata.json" || { rm -rf "$tmp"; return 1; }
+    fi
+    if [[ -f "$SINGBOX_SERVICE" ]]; then
+        cp -a "$SINGBOX_SERVICE" "${tmp}/sing-box.service" || { rm -rf "$tmp"; return 1; }
+    fi
+    if [[ -f "${DATA_DIR}/installed_version" ]]; then
+        cp -a "${DATA_DIR}/installed_version" "${tmp}/installed_version"
+    fi
+
+    # Preserve a timestamped history as well as a convenient latest snapshot.
+    mkdir -p "${dest}/history/${stamp}" || { rm -rf "$tmp"; return 1; }
+    cp -a "${tmp}/." "${dest}/history/${stamp}/" || { rm -rf "$tmp"; return 1; }
+    rm -rf "${dest}/latest.old"
+    [[ ! -d "${dest}/latest" ]] || mv "${dest}/latest" "${dest}/latest.old"
+    mv "$tmp" "${dest}/latest" || {
+        [[ -d "${dest}/latest.old" ]] && mv "${dest}/latest.old" "${dest}/latest"
+        return 1
+    }
+    rm -rf "${dest}/latest.old"
+    chmod 700 "$dest" "${dest}/history" "${dest}/history/${stamp}" "${dest}/latest"
+    # Keep the latest snapshot plus five timestamped history copies to limit disk use.
+    local old_history
+    while IFS= read -r old_history; do
+        [[ -n "$old_history" ]] && rm -rf -- "$old_history"
+    done < <(find "${dest}/history" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort -r | tail -n +6 | while IFS= read -r name; do printf '%s\n' "${dest}/history/${name}"; done)
+    print_info "已分别备份当前 ${profile} 内核：v${version}"
+}
+
+validate_official_kernel_candidate() {
+    local candidate=$1 expected_version=$2 actual_version
+    [[ -x "$candidate" ]] || return 1
+    actual_version=$("$candidate" version 2>/dev/null | sed -n 's/^sing-box version[[:space:]]\+v\?\([^[:space:]]\+\).*/\1/p' | head -1)
+    [[ "$actual_version" == "$expected_version" ]] || {
+        print_error "官方候选内核版本不匹配：期望 ${expected_version}，实际 ${actual_version:-unknown}"
+        return 1
+    }
+    [[ ! -f "$SINGBOX_CONFIG" ]] || "$candidate" check -c "$SINGBOX_CONFIG" || {
+        print_error "官方候选内核无法加载当前配置；为保护现有服务，取消切换"
+        return 1
+    }
+}
+
+install_kernel_candidate_transaction() {
+    local candidate=$1 version=$2 source_kind=$3 start_after_install=${4:-true}
+    local revision=${5:-$SINGBOX_PROJECT_KERNEL_REVISION} require_custom=${6:-false}
+    local target backup_dir old_bin old_meta old_service old_installed was_active=false
+    local had_bin=false had_meta=false had_service=false had_installed=false
     target="${SINGBOX_INSTALL_BIN:-/usr/local/bin/sing-box}"
-    mkdir -p "$(dirname "$target")"
-    backup="${target}.backup.$(date +%Y%m%d_%H%M%S)"
+    [[ -x "$candidate" ]] || { print_error "候选内核不存在或不可执行"; return 1; }
+
+    if [[ "$require_custom" == true ]]; then
+        validate_project_kernel_candidate "$candidate" "$version" || return 1
+    else
+        validate_official_kernel_candidate "$candidate" "$version" || return 1
+    fi
+
+    save_current_kernel_profile || {
+        print_error "当前内核备份失败，取消切换"
+        return 1
+    }
+
+    backup_dir=$(mktemp -d "${SINGBOX_BUILD_DIR}/kernel-tx.XXXXXX") || return 1
+    old_bin="${backup_dir}/sing-box"
+    old_meta="${backup_dir}/metadata.json"
+    old_service="${backup_dir}/sing-box.service"
+    old_installed="${backup_dir}/installed_version"
+
+    if [[ -x "$target" ]]; then cp -a "$target" "$old_bin" || { rm -rf "$backup_dir"; return 1; }; had_bin=true
+    else
+        local current_bin
+        current_bin=$(get_singbox_bin)
+        if [[ -x "$current_bin" ]]; then cp -a "$current_bin" "$old_bin" || { rm -rf "$backup_dir"; return 1; }; had_bin=true; fi
+    fi
+    [[ -f "$SINGBOX_PROJECT_KERNEL_METADATA" ]] && { cp -a "$SINGBOX_PROJECT_KERNEL_METADATA" "$old_meta"; had_meta=true; }
+    [[ -f "$SINGBOX_SERVICE" ]] && { cp -a "$SINGBOX_SERVICE" "$old_service"; had_service=true; }
+    [[ -f "${DATA_DIR}/installed_version" ]] && { cp -a "${DATA_DIR}/installed_version" "$old_installed"; had_installed=true; }
     systemctl is-active --quiet sing-box 2>/dev/null && was_active=true
-    [[ -f "$target" ]] && cp -a "$target" "$backup"
-    systemctl stop sing-box 2>/dev/null || true
+
+    rollback_kernel_transaction() {
+        print_error "切换失败，正在恢复原内核及元数据"
+        systemctl stop sing-box 2>/dev/null || true
+        if [[ "$had_bin" == true ]]; then install -m 0755 "$old_bin" "$target"
+        else rm -f "$target"; fi
+        if [[ "$had_meta" == true ]]; then cp -a "$old_meta" "$SINGBOX_PROJECT_KERNEL_METADATA"
+        else rm -f "$SINGBOX_PROJECT_KERNEL_METADATA"; fi
+        if [[ "$had_service" == true ]]; then cp -a "$old_service" "$SINGBOX_SERVICE"
+        else rm -f "$SINGBOX_SERVICE"; fi
+        if [[ "$had_installed" == true ]]; then cp -a "$old_installed" "${DATA_DIR}/installed_version"
+        else rm -f "${DATA_DIR}/installed_version"; fi
+        systemctl daemon-reload
+        if [[ "$was_active" == true ]]; then systemctl restart sing-box 2>/dev/null || true; fi
+        rm -rf "$backup_dir"
+    }
+
+    if [[ "$start_after_install" == true && "$was_active" == true ]]; then
+        systemctl stop sing-box 2>/dev/null || { rm -rf "$backup_dir"; return 1; }
+    fi
+    mkdir -p "$(dirname "$target")" || { rollback_kernel_transaction; return 1; }
     if ! install -m 0755 "$candidate" "${target}.new" || ! mv -f "${target}.new" "$target"; then
-        if [[ -f "$backup" ]]; then cp -a "$backup" "$target"; else rm -f "$target"; fi
-        $was_active && systemctl start sing-box 2>/dev/null || true
+        rm -f "${target}.new"
+        rollback_kernel_transaction
         return 1
     fi
     SINGBOX_BIN="$target"
+
     if ! create_systemd_service "$target"; then
-        print_error "systemd 服务文件创建失败，正在回滚内核"
-        if [[ -f "$backup" ]]; then cp -a "$backup" "$target"; else rm -f "$target"; fi
-        $was_active && systemctl start sing-box 2>/dev/null || true
+        rollback_kernel_transaction
         return 1
     fi
-    systemctl daemon-reload
+    systemctl daemon-reload || { rollback_kernel_transaction; return 1; }
     systemctl enable sing-box >/dev/null 2>&1 || true
     systemctl enable --now sing-box-user-limits.timer >/dev/null 2>&1 || print_warning "用户限制定时器启用失败"
+
     if [[ "$start_after_install" == true ]]; then
         if ! systemctl restart sing-box || { sleep 2; ! systemctl is-active --quiet sing-box; }; then
-            print_error "新内核启动失败，正在自动回滚"
-            if [[ -f "$backup" ]]; then cp -a "$backup" "$target"; else rm -f "$target"; fi
-            systemctl daemon-reload
-            $was_active && systemctl restart sing-box 2>/dev/null || true
+            rollback_kernel_transaction
             return 1
         fi
     fi
-    write_project_kernel_metadata "$target" "$version" "github-release" "$revision" || {
-        print_error "项目内核标识写入失败，正在回滚内核"
-        systemctl stop sing-box 2>/dev/null || true
-        if [[ -f "$backup" ]]; then cp -a "$backup" "$target"; else rm -f "$target"; fi
-        $was_active && systemctl restart sing-box 2>/dev/null || true
+
+    if ! write_project_kernel_metadata "$target" "$version" "$source_kind" "$revision"; then
+        rollback_kernel_transaction
         return 1
-    }
+    fi
     printf '%s\n' "$version" > "${DATA_DIR}/installed_version"
     chmod 600 "${DATA_DIR}/installed_version"
-    print_success "sing-box v${version} 项目内核安装成功"
+    rm -rf "$backup_dir"
+    print_success "sing-box v${version} 已切换，来源：${source_kind}"
+}
+
+resolve_official_release() {
+    local requested=${1:-latest} api release version
+    if [[ "$requested" == "latest" ]]; then
+        api="https://api.github.com/repos/SagerNet/sing-box/releases/latest"
+    else
+        [[ "$requested" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]] || return 1
+        api="https://api.github.com/repos/SagerNet/sing-box/releases/tags/v${requested}"
+    fi
+    release=$(curl -fsSL --retry 3 --connect-timeout 15 \
+        -H 'Accept: application/vnd.github+json' \
+        -H 'X-GitHub-Api-Version: 2022-11-28' "$api") || return 1
+    jq -e '.draft == false and .prerelease == false' <<< "$release" >/dev/null 2>&1 || {
+        print_error "指定版本不是官方稳定 Release"
+        return 1
+    }
+    version=$(jq -r '.tag_name // empty' <<< "$release" | sed 's/^v//')
+    [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]] || return 1
+    printf '%s\n' "$release"
+}
+
+resolve_official_arch() {
+    case "$(uname -m)" in
+        x86_64|amd64) printf 'amd64\n' ;;
+        aarch64|arm64) printf 'arm64\n' ;;
+        armv7l|armv7) printf 'armv7\n' ;;
+        armv6l|armv6) printf 'armv6\n' ;;
+        *) return 1 ;;
+    esac
+}
+
+download_and_install_official_singbox() {
+    local requested=${1:-latest} start_after_install=${2:-true}
+    local release version arch asset asset_url digest expected work archive member candidate
+    release=$(resolve_official_release "$requested") || {
+        print_error "无法从 SagerNet/sing-box 获取官方稳定版 Release"
+        return 1
+    }
+    version=$(jq -r '.tag_name' <<< "$release" | sed 's/^v//')
+    arch=$(resolve_official_arch) || {
+        print_error "官方安装暂不支持当前架构：$(uname -m)"
+        return 1
+    }
+    asset="sing-box-${version}-linux-${arch}.tar.gz"
+    asset_url=$(jq -r --arg name "$asset" '.assets[] | select(.name == $name) | .browser_download_url' <<< "$release" | head -1)
+    digest=$(jq -r --arg name "$asset" '.assets[] | select(.name == $name) | .digest // empty' <<< "$release" | head -1)
+    expected=${digest#sha256:}
+    [[ -n "$asset_url" && "$expected" =~ ^[a-fA-F0-9]{64}$ ]] || {
+        print_error "官方 Release 缺少 ${asset} 或 SHA256 digest；拒绝下载未校验文件"
+        return 1
+    }
+
+    mkdir -p "$SINGBOX_BUILD_DIR" || return 1
+    work=$(mktemp -d "${SINGBOX_BUILD_DIR}/official.XXXXXX") || return 1
+    archive="${work}/${asset}"
+    candidate="${work}/sing-box"
+    print_info "从官方 GitHub Release 下载 sing-box v${version} (${arch})"
+    if ! curl -fL --retry 3 --connect-timeout 15 "$asset_url" -o "$archive"; then
+        rm -rf "$work"
+        print_error "官方内核下载失败"
+        return 1
+    fi
+    if ! printf '%s  %s\n' "$expected" "$archive" | sha256sum -c -; then
+        rm -rf "$work"
+        print_error "官方内核 SHA256 校验失败"
+        return 1
+    fi
+
+    member=$(tar -tzf "$archive" 2>/dev/null | awk '
+        /(^|\/)sing-box$/ && $0 !~ /(^|\/)\.\.(\/|$)/ && $0 !~ /^\// { print; count++ }
+        END { if (count != 1) exit 1 }
+    ') || {
+        rm -rf "$work"
+        print_error "官方压缩包内 sing-box 文件结构异常"
+        return 1
+    }
+    if ! tar -xOzf "$archive" "$member" > "$candidate"; then
+        rm -rf "$work"
+        print_error "无法从官方压缩包提取 sing-box"
+        return 1
+    fi
+    chmod 0755 "$candidate"
+    validate_official_kernel_candidate "$candidate" "$version" || {
+        rm -rf "$work"
+        return 1
+    }
+    install_kernel_candidate_transaction "$candidate" "$version" "official-release" "$start_after_install" "0" false
+    local status=$?
+    rm -rf "$work"
+    return "$status"
+}
+
+restore_saved_kernel_profile() {
+    local profile=$1 dir="${SINGBOX_KERNEL_PROFILE_DIR}/${1}/latest"
+    local candidate="${dir}/sing-box" version source revision
+    [[ -x "$candidate" ]] || {
+        print_error "没有找到已保存的 ${profile} 内核备份"
+        return 1
+    }
+    version=$(cat "${dir}/version" 2>/dev/null)
+    [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]] || return 1
+    source=$(jq -r '.source // empty' "${dir}/metadata.json" 2>/dev/null || true)
+    revision=$(jq -r '.kernel_revision // 0' "${dir}/metadata.json" 2>/dev/null || echo 0)
+    if [[ "$profile" == "custom" ]]; then
+        install_kernel_candidate_transaction "$candidate" "$version" "${source:-source-build}" true "${revision:-1}" true
+    else
+        install_kernel_candidate_transaction "$candidate" "$version" "${source:-official-release}" true "0" false
+    fi
+}
+
+show_kernel_profile_status() {
+    local bin version source profile dir
+    bin=$(get_singbox_bin)
+    version=$(get_singbox_version_number 2>/dev/null || echo unknown)
+    source=$(jq -r '.source // "unknown"' "$SINGBOX_PROJECT_KERNEL_METADATA" 2>/dev/null || echo unknown)
+    profile=$(kernel_source_profile "$source")
+    echo ""
+    print_menu_info "当前版本" "$version"
+    print_menu_info "当前来源" "$source"
+    print_menu_info "当前档案" "$profile"
+    for profile in official custom unknown; do
+        dir="${SINGBOX_KERNEL_PROFILE_DIR}/${profile}/latest"
+        if [[ -x "${dir}/sing-box" ]]; then
+            print_menu_info "${profile} 备份" "$(cat "${dir}/version" 2>/dev/null || echo unknown)"
+        else
+            print_menu_info "${profile} 备份" "暂无"
+        fi
+    done
+}
+
+install_prebuilt_singbox_candidate() {
+    local candidate=$1 version=$2 start_after_install=${3:-true} revision=${4:-$SINGBOX_PROJECT_KERNEL_REVISION}
+    install_kernel_candidate_transaction "$candidate" "$version" "github-release" "$start_after_install" "$revision" true
 }
 
 download_and_install_prebuilt_singbox() {
@@ -1240,6 +1462,11 @@ build_singbox_from_source_and_install() {
     "$candidate" version | grep -q 'with_v2ray_api' || { rm -rf "$work"; print_error "候选内核缺少 with_v2ray_api 构建标签"; return 1; }
     "$candidate" version | grep -q 'with_clash_api' || { rm -rf "$work"; print_error "候选内核缺少 with_clash_api 构建标签"; return 1; }
     [[ ! -f "$SINGBOX_CONFIG" ]] || "$candidate" check -c "$SINGBOX_CONFIG" || { rm -rf "$work"; print_error "候选内核无法加载当前配置"; return 1; }
+    save_current_kernel_profile || {
+        rm -rf "$work"
+        print_error "当前内核备份失败，取消自定义内核切换"
+        return 1
+    }
     target="${SINGBOX_INSTALL_BIN:-/usr/local/bin/sing-box}"
     mkdir -p "$(dirname "$target")"
     backup="${target}.backup.$(date +%Y%m%d_%H%M%S)"
@@ -1358,25 +1585,89 @@ install_sing-box() {
 
 update_sing-box() {
     prepare_singbox_storage || return 1
-    echo -e "${CYAN}1.${NC} 项目稳定版（已预编译验证，推荐）"
-    echo -e "${CYAN}2.${NC} 最新测试版"
-    echo -e "${CYAN}3.${NC} 指定版本"
-    read -p "请选择 [1-3，默认1]: " choice
-    choice=${choice:-1}
-    local channel=stable explicit="" version
-    case "$choice" in
-        1) channel=stable ;;
-        2) channel=beta ;;
-        3) read -p "目标版本: " explicit ;;
-        *) return 1 ;;
-    esac
-    version=$(resolve_singbox_version "$channel" "$explicit") || return 1
-    build_and_install_singbox "$version" || return 1
-    generate_singbox_config || {
-        print_warning "内核已更新，但实时监控配置生成失败；现有节点仍保持运行"
-        return 1
-    }
-    restart_sing-box
+
+    while true; do
+        echo ""
+        print_header "sing-box 内核更新 / 双版本切换"
+        echo -e "${CYAN}1.${NC} 官方最新稳定版（GitHub Release，推荐）"
+        echo -e "${CYAN}2.${NC} 官方指定稳定版"
+        echo -e "${CYAN}3.${NC} 项目自定义稳定版（保留在线用户扩展）"
+        echo -e "${CYAN}4.${NC} 恢复已备份的官方版"
+        echo -e "${CYAN}5.${NC} 恢复已备份的项目自定义版"
+        echo -e "${CYAN}6.${NC} 查看当前内核及双档备份"
+        echo -e "${CYAN}0.${NC} 返回"
+        echo ""
+        read -r -p "请选择 [0-6]: " choice
+
+        case "$choice" in
+            1)
+                print_warning "官方原版不包含本项目 inboundUser 自定义补丁；在线用户统计扩展可能不可用。"
+                read -r -p "确认从 SagerNet/sing-box 安装最新稳定版？[y/N]: " confirm
+                [[ "$confirm" =~ ^[Yy]$ ]] || continue
+                download_and_install_official_singbox latest true || {
+                    print_error "官方稳定版安装失败；原内核已保留或自动回滚"
+                    continue
+                }
+                ;;
+            2)
+                local requested
+                read -r -p "请输入官方稳定版本号（例如 1.14.13）: " requested
+                [[ "$requested" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]] || {
+                    print_error "版本号格式无效"
+                    continue
+                }
+                print_warning "官方原版不包含本项目 inboundUser 自定义补丁；在线用户统计扩展可能不可用。"
+                read -r -p "确认安装官方 v${requested}？[y/N]: " confirm
+                [[ "$confirm" =~ ^[Yy]$ ]] || continue
+                download_and_install_official_singbox "$requested" true || {
+                    print_error "官方指定版本安装失败；原内核已保留或自动回滚"
+                    continue
+                }
+                ;;
+            3)
+                print_info "读取项目 kernel-stable 清单并安装自定义稳定版..."
+                local custom_version
+                custom_version=$(resolve_project_kernel_version) || {
+                    print_error "无法获取项目自定义稳定版清单"
+                    continue
+                }
+                print_info "项目自定义版本：v${custom_version}"
+                build_and_install_singbox "$custom_version" true || {
+                    print_error "项目自定义版安装失败；原内核已保留或自动回滚"
+                    continue
+                }
+                generate_singbox_config || print_warning "内核已切换，但配置生成器未能更新；当前配置文件未主动删除"
+                systemctl restart sing-box || print_error "服务重启失败，请检查 journalctl -u sing-box"
+                ;;
+            4)
+                restore_saved_kernel_profile official || {
+                    print_error "恢复官方版备份失败"
+                    continue
+                }
+                ;;
+            5)
+                restore_saved_kernel_profile custom || {
+                    print_error "恢复项目自定义版备份失败"
+                    continue
+                }
+                ;;
+            6)
+                show_kernel_profile_status
+                ;;
+            0|"")
+                return 0
+                ;;
+            *)
+                print_error "无效选择"
+                ;;
+        esac
+
+        echo ""
+        print_info "当前内核信息："
+        show_kernel_profile_status
+        echo ""
+        read -r -p "按 Enter 返回内核管理菜单..." _
+    done
 }
 
 resolve_tunnel_endpoint() {
