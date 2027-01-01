@@ -958,23 +958,33 @@ run_singbox_go_build() {
 }
 
 apply_clash_api_user_patch() {
-    local source=$1 tracker_file
-    tracker_file="$source/experimental/clashapi/trafficontrol/tracker.go"
-    [[ -f "$tracker_file" ]] || {
-        print_error "Clash API 连接跟踪源码不存在，无法加入在线用户字段"
-        return 1
-    }
-    grep -q '"inboundUser":[[:space:]]*t.Metadata.User' "$tracker_file" && return 0
-    if grep -q '"inboundUser"' "$tracker_file"; then
-        print_error "Clash API 已存在未知的 inboundUser 实现，拒绝重复修改"
+    # 1.13.x: experimental/clashapi/trafficontrol；1.14+: common/trafficcontrol。
+    # 按内容定位，不写死路径；找不到或不唯一时拒绝修改。
+    local source=$1 file expr dir
+    local -a hits=()
+    SINGBOX_PATCHED_FILE=""
+    for dir in common/trafficcontrol experimental/clashapi; do
+        [[ -d "$source/$dir" ]] || continue
+        while IFS= read -r file; do
+            [[ -n "$file" ]] && hits+=("$file")
+        done < <(grep -rlE --include='*.go' --exclude='*_test.go' '"processPath":[[:space:]]' "$source/$dir" 2>/dev/null)
+    done
+    if (( ${#hits[@]} != 1 )); then
+        print_error "未能唯一定位连接跟踪源码（匹配 ${#hits[@]} 个文件），无法加入在线用户字段"
         return 1
     fi
-    grep -q '"processPath":[[:space:]]*processPath,' "$tracker_file" || {
-        print_error "Clash API 源码结构已变化，无法安全应用在线用户补丁"
+    file=${hits[0]}
+    SINGBOX_PATCHED_FILE="$file"
+    grep -qE '"inboundUser":[[:space:]]*[A-Za-z0-9_.]+\.User' "$file" && return 0
+    if grep -q '"inboundUser"' "$file"; then
+        print_error "已存在未知的 inboundUser 实现，拒绝重复修改"
         return 1
-    }
-    sed -i '/"processPath":[[:space:]]*processPath,/a\            "inboundUser":     t.Metadata.User,' "$tracker_file" || return 1
-    grep -q '"inboundUser":[[:space:]]*t.Metadata.User' "$tracker_file" || {
+    fi
+    # 从同一张 map 的 network 字段推断元数据变量名
+    expr=$(sed -nE 's/.*"network":[[:space:]]*([A-Za-z0-9_.]+)\.Network,.*/\1/p' "$file" | head -1)
+    expr=${expr:-t.Metadata}
+    sed -i -E "/\"processPath\":[[:space:]]/a\\            \"inboundUser\": ${expr}.User," "$file" || return 1
+    [[ $(grep -c '"inboundUser"' "$file") -eq 1 ]] || {
         print_error "在线用户字段补丁应用失败"
         return 1
     }
@@ -1105,6 +1115,15 @@ save_current_kernel_profile() {
     print_info "已分别备份当前 ${profile} 内核：v${version}"
 }
 
+# 官方二进制不含 with_v2ray_api 等标签：按候选内核能力裁剪配置副本
+adapt_config_for_binary() {
+    local bin=$1 input=$2 output=$3 info filter='.'
+    info=$("$bin" version 2>/dev/null) || return 1
+    grep -qw 'with_v2ray_api' <<< "$info" || filter+=' | del(.experimental.v2ray_api)'
+    grep -qw 'with_clash_api' <<< "$info" || filter+=' | del(.experimental.clash_api)'
+    (umask 077; jq "$filter" "$input" > "$output")
+}
+
 validate_official_kernel_candidate() {
     local candidate=$1 expected_version=$2 actual_version
     [[ -x "$candidate" ]] || return 1
@@ -1113,17 +1132,21 @@ validate_official_kernel_candidate() {
         print_error "官方候选内核版本不匹配：期望 ${expected_version}，实际 ${actual_version:-unknown}"
         return 1
     }
-    [[ ! -f "$SINGBOX_CONFIG" ]] || "$candidate" check -c "$SINGBOX_CONFIG" || {
-        print_error "官方候选内核无法加载当前配置；为保护现有服务，取消切换"
-        return 1
-    }
+    [[ -f "$SINGBOX_CONFIG" ]] || return 0
+    local adapted status=0
+    adapted=$(mktemp "${SINGBOX_CONFIG}.official.XXXXXX") || return 1
+    adapt_config_for_binary "$candidate" "$SINGBOX_CONFIG" "$adapted" \
+        && "$candidate" check -c "$adapted" || status=1
+    rm -f "$adapted"
+    (( status == 0 )) || print_error "官方候选内核无法加载当前配置（原因见上方 check 输出），取消切换"
+    return "$status"
 }
 
 install_kernel_candidate_transaction() {
     local candidate=$1 version=$2 source_kind=$3 start_after_install=${4:-true}
     local revision=${5:-$SINGBOX_PROJECT_KERNEL_REVISION} require_custom=${6:-false}
     local target backup_dir old_bin old_meta old_service old_installed was_active=false
-    local had_bin=false had_meta=false had_service=false had_installed=false
+    local had_bin=false had_meta=false had_service=false had_installed=false had_config=false
     target="${SINGBOX_INSTALL_BIN:-/usr/local/bin/sing-box}"
     [[ -x "$candidate" ]] || { print_error "候选内核不存在或不可执行"; return 1; }
 
@@ -1153,6 +1176,7 @@ install_kernel_candidate_transaction() {
     [[ -f "$SINGBOX_PROJECT_KERNEL_METADATA" ]] && { cp -a "$SINGBOX_PROJECT_KERNEL_METADATA" "$old_meta"; had_meta=true; }
     [[ -f "$SINGBOX_SERVICE" ]] && { cp -a "$SINGBOX_SERVICE" "$old_service"; had_service=true; }
     [[ -f "${DATA_DIR}/installed_version" ]] && { cp -a "${DATA_DIR}/installed_version" "$old_installed"; had_installed=true; }
+    [[ -f "$SINGBOX_CONFIG" ]] && { cp -a "$SINGBOX_CONFIG" "${backup_dir}/config.json" || { rm -rf "$backup_dir"; return 1; }; had_config=true; }
     systemctl is-active --quiet sing-box 2>/dev/null && was_active=true
 
     rollback_kernel_transaction() {
@@ -1166,6 +1190,7 @@ install_kernel_candidate_transaction() {
         else rm -f "$SINGBOX_SERVICE"; fi
         if [[ "$had_installed" == true ]]; then cp -a "$old_installed" "${DATA_DIR}/installed_version"
         else rm -f "${DATA_DIR}/installed_version"; fi
+        if [[ "$had_config" == true ]]; then cp -a "${backup_dir}/config.json" "$SINGBOX_CONFIG"; fi
         systemctl daemon-reload
         if [[ "$was_active" == true ]]; then systemctl restart sing-box 2>/dev/null || true; fi
         rm -rf "$backup_dir"
@@ -1181,6 +1206,14 @@ install_kernel_candidate_transaction() {
         return 1
     fi
     SINGBOX_BIN="$target"
+
+    if [[ "$require_custom" != true && "$had_config" == true ]]; then
+        if ! adapt_config_for_binary "$target" "${backup_dir}/config.json" "${backup_dir}/adapted.json" \
+            || ! install -m 0600 "${backup_dir}/adapted.json" "$SINGBOX_CONFIG"; then
+            rollback_kernel_transaction
+            return 1
+        fi
+    fi
 
     if ! create_systemd_service "$target"; then
         rollback_kernel_transaction
@@ -1437,7 +1470,7 @@ build_singbox_from_source_and_install() {
         return 1
     fi
     apply_clash_api_user_patch "$source" || { rm -rf "$work"; return 1; }
-    (cd "$source" && "$go_bin" fmt ./experimental/clashapi/trafficontrol >/dev/null) || {
+    (cd "$source" && "$go_bin" fmt "./$(dirname "${SINGBOX_PATCHED_FILE#"$source"/}")" >/dev/null) || {
         rm -rf "$work"
         print_error "在线用户字段补丁格式化失败"
         return 1
@@ -1601,7 +1634,7 @@ update_sing-box() {
 
         case "$choice" in
             1)
-                print_warning "官方原版不包含本项目 inboundUser 自定义补丁；在线用户统计扩展可能不可用。"
+                print_warning "官方原版没有 v2ray_api 和在线用户补丁：流量统计、在线用户将停用，流量配额限制不会再累计。"
                 read -r -p "确认从 SagerNet/sing-box 安装最新稳定版？[y/N]: " confirm
                 [[ "$confirm" =~ ^[Yy]$ ]] || continue
                 download_and_install_official_singbox latest true || {
@@ -1616,7 +1649,7 @@ update_sing-box() {
                     print_error "版本号格式无效"
                     continue
                 }
-                print_warning "官方原版不包含本项目 inboundUser 自定义补丁；在线用户统计扩展可能不可用。"
+                print_warning "官方原版没有 v2ray_api 和在线用户补丁：流量统计、在线用户将停用，流量配额限制不会再累计。"
                 read -r -p "确认安装官方 v${requested}？[y/N]: " confirm
                 [[ "$confirm" =~ ^[Yy]$ ]] || continue
                 download_and_install_official_singbox "$requested" true || {
@@ -1636,8 +1669,7 @@ update_sing-box() {
                     print_error "项目自定义版安装失败；原内核已保留或自动回滚"
                     continue
                 }
-                generate_singbox_config || print_warning "内核已切换，但配置生成器未能更新；当前配置文件未主动删除"
-                systemctl restart sing-box || print_error "服务重启失败，请检查 journalctl -u sing-box"
+                { generate_singbox_config && restart_sing-box; } || print_warning "内核已切换，但配置未能重新生成，请检查 journalctl -u sing-box"
                 ;;
             4)
                 restore_saved_kernel_profile official || {
@@ -1650,6 +1682,7 @@ update_sing-box() {
                     print_error "恢复项目自定义版备份失败"
                     continue
                 }
+                { generate_singbox_config && restart_sing-box; } || print_warning "内核已恢复，但配置未能重新生成"
                 ;;
             6)
                 show_kernel_profile_status
