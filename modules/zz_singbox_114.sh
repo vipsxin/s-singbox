@@ -14,7 +14,11 @@ fi
 TRAFFIC_COUNTERS_FILE="${TRAFFIC_COUNTERS_FILE:-${DATA_DIR}/traffic_counters.json}"
 SINGBOX_BUILD_DIR="${SINGBOX_BUILD_DIR:-${DATA_DIR}/build}"
 SINGBOX_GO_DIR="${SINGBOX_GO_DIR:-${DATA_DIR}/toolchains/go}"
-SINGBOX_KERNEL_RELEASE_REPO="${SINGBOX_KERNEL_RELEASE_REPO:-sindricn/s-singbox}"
+# 与 install.sh 中的默认仓库保持一致。
+# 项目 GitHub Actions 将 kernel-stable 清单发布到当前项目仓库；
+# 旧默认值 sindricn/s-singbox 会读取旧仓库的清单，导致稳定内核长期停留在 1.13.21。
+# 如使用自己的 fork，可通过 SINGBOX_KERNEL_RELEASE_REPO 覆盖。
+SINGBOX_KERNEL_RELEASE_REPO="${SINGBOX_KERNEL_RELEASE_REPO:-vipsxin/s-singbox}"
 SINGBOX_KERNEL_CHANNEL_TAG="${SINGBOX_KERNEL_CHANNEL_TAG:-kernel-stable}"
 SINGBOX_PROJECT_KERNEL_REVISION="${SINGBOX_PROJECT_KERNEL_REVISION:-1}"
 SINGBOX_PROJECT_KERNEL_METADATA="${SINGBOX_PROJECT_KERNEL_METADATA:-${DATA_DIR}/project_kernel.json}"
