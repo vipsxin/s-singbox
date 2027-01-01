@@ -14,10 +14,7 @@ fi
 TRAFFIC_COUNTERS_FILE="${TRAFFIC_COUNTERS_FILE:-${DATA_DIR}/traffic_counters.json}"
 SINGBOX_BUILD_DIR="${SINGBOX_BUILD_DIR:-${DATA_DIR}/build}"
 SINGBOX_GO_DIR="${SINGBOX_GO_DIR:-${DATA_DIR}/toolchains/go}"
-# 与 install.sh 中的默认仓库保持一致。
-# 项目 GitHub Actions 将 kernel-stable 清单发布到当前项目仓库；
-# 旧默认值 sindricn/s-singbox 会读取旧仓库的清单，导致稳定内核长期停留在 1.13.21。
-# 如使用自己的 fork，可通过 SINGBOX_KERNEL_RELEASE_REPO 覆盖。
+# 默认读取本项目仓库发布的 kernel-stable 清单；可通过环境变量覆盖 fork。
 SINGBOX_KERNEL_RELEASE_REPO="${SINGBOX_KERNEL_RELEASE_REPO:-vipsxin/s-singbox}"
 SINGBOX_KERNEL_CHANNEL_TAG="${SINGBOX_KERNEL_CHANNEL_TAG:-kernel-stable}"
 SINGBOX_PROJECT_KERNEL_REVISION="${SINGBOX_PROJECT_KERNEL_REVISION:-1}"
@@ -961,25 +958,67 @@ run_singbox_go_build() {
     print_success "sing-box 编译完成，用时 $((SECONDS - start_time)) 秒"
 }
 
-apply_clash_api_user_patch() {
-    local source=$1 tracker_file
-    tracker_file="$source/experimental/clashapi/trafficontrol/tracker.go"
-    [[ -f "$tracker_file" ]] || {
-        print_error "Clash API 连接跟踪源码不存在，无法加入在线用户字段"
-        return 1
-    }
-    grep -q '"inboundUser":[[:space:]]*t.Metadata.User' "$tracker_file" && return 0
-    if grep -q '"inboundUser"' "$tracker_file"; then
-        print_error "Clash API 已存在未知的 inboundUser 实现，拒绝重复修改"
+# 返回当前 sing-box 版本中 Clash API 连接 JSON 的实际源码文件。
+# 1.10/1.11 等旧结构使用 experimental/clashapi/trafficontrol/tracker.go；
+# 1.14 起流量跟踪移至 common/trafficcontrol，Clash JSON 序列化位于
+# experimental/clashapi/connections.go。
+clash_api_user_patch_file() {
+    local source=$1 legacy modern
+    legacy="$source/experimental/clashapi/trafficontrol/tracker.go"
+    modern="$source/experimental/clashapi/connections.go"
+    if [[ -f "$legacy" ]]; then
+        printf '%s\n' "$legacy"
+    elif [[ -f "$modern" ]]; then
+        printf '%s\n' "$modern"
+    else
+        print_error "未找到受支持的 Clash API 连接序列化源码（旧版 tracker.go / 新版 connections.go）"
         return 1
     fi
-    grep -q '"processPath":[[:space:]]*processPath,' "$tracker_file" || {
-        print_error "Clash API 源码结构已变化，无法安全应用在线用户补丁"
-        return 1
-    }
-    sed -i '/"processPath":[[:space:]]*processPath,/a\            "inboundUser":     t.Metadata.User,' "$tracker_file" || return 1
-    grep -q '"inboundUser":[[:space:]]*t.Metadata.User' "$tracker_file" || {
-        print_error "在线用户字段补丁应用失败"
+}
+
+clash_api_user_patch_applied() {
+    local source=$1 patch_file
+    patch_file=$(clash_api_user_patch_file "$source") || return 1
+    if [[ "$patch_file" == */experimental/clashapi/trafficontrol/tracker.go ]]; then
+        grep -Eq '"inboundUser":[[:space:]]*t\.Metadata\.User' "$patch_file"
+    else
+        grep -Eq '"inboundUser":[[:space:]]*c\.Metadata\.User' "$patch_file"
+    fi
+}
+
+apply_clash_api_user_patch() {
+    local source=$1 patch_file
+    patch_file=$(clash_api_user_patch_file "$source") || return 1
+
+    # Legacy source layout (pre-1.14).
+    if [[ "$patch_file" == */experimental/clashapi/trafficontrol/tracker.go ]]; then
+        grep -Eq '"inboundUser":[[:space:]]*t\.Metadata\.User' "$patch_file" && return 0
+        if grep -q '"inboundUser"' "$patch_file"; then
+            print_error "旧版 Clash API 已存在未知的 inboundUser 实现，拒绝重复修改"
+            return 1
+        fi
+        grep -Eq '"processPath":[[:space:]]*processPath,' "$patch_file" || {
+            print_error "旧版 Clash API 源码结构已变化，无法安全应用在线用户补丁"
+            return 1
+        }
+        sed -i '/"processPath":[[:space:]]*processPath,/a\            "inboundUser":     t.Metadata.User,' "$patch_file" || return 1
+    else
+        # Modern source layout (1.14+): the JSON object is assembled in
+        # experimental/clashapi/connections.go from connectionObject c.
+        grep -Eq '"inboundUser":[[:space:]]*c\.Metadata\.User' "$patch_file" && return 0
+        if grep -q '"inboundUser"' "$patch_file"; then
+            print_error "新版 Clash API 已存在未知的 inboundUser 实现，拒绝重复修改"
+            return 1
+        fi
+        grep -Eq '"processPath":[[:space:]]*processPath,' "$patch_file" || {
+            print_error "新版 Clash API connections.go 结构已变化，无法安全应用在线用户补丁"
+            return 1
+        }
+        sed -i '/"processPath":[[:space:]]*processPath,/a\            "inboundUser": c.Metadata.User,' "$patch_file" || return 1
+    fi
+
+    clash_api_user_patch_applied "$source" || {
+        print_error "在线用户字段补丁应用失败或验证不通过"
         return 1
     }
 }
